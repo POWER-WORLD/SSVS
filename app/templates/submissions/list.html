@@ -597,7 +597,7 @@
           </div>
 
           <!-- Group 4: Dynamic Custom Form Assessment Questions -->
-          {% set custom_fields = form.fields.all() %}
+          {% set custom_fields = form.get_fields() %}
           {% if custom_fields %}
           <div class="col-12">
             <div class="export-category-card">

@@ -1,9 +1,10 @@
 import math
 from typing import Dict, Any, List, Optional
 from app.models.scoring import ScoreFormula, FormulaRule, CalculatedScore, LeaderboardEntry
-from app.models.submission import Submission, SubmissionValue
+from app.models.submission import Submission
 from app.models.platform_profile import PlatformProfile
 from app.models import db
+from app.storage import DynamicDocumentRepository
 from .normalizer import Normalizer
 
 def safe_float(val: Any, default: float = 0.0) -> float:
@@ -24,7 +25,7 @@ class FormulaEvaluator:
     def extract_metric_values(
         submission: Submission,
         profiles: Optional[List[PlatformProfile]] = None,
-        values: Optional[List[SubmissionValue]] = None
+        dynamic_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, float]:
         """Flatten submission attributes, platform profiles, and custom form fields into a numeric metrics dictionary."""
         metrics: Dict[str, float] = {
@@ -60,11 +61,11 @@ class FormulaEvaluator:
             'topcoder_solved': 0.0
         }
 
-        # Inspect extracted platform profiles (using preloaded list when provided)
+        # Inspect extracted platform profiles (using preloaded list and MongoDB payloads when provided)
         profile_list = profiles if profiles is not None else submission.platform_profiles.all()
         for profile in profile_list:
             p_name = profile.platform_name.lower()
-            raw = profile.raw_data or {}
+            raw = profile.effective_raw_data
 
             if p_name == 'leetcode':
                 metrics['leetcode_solved'] = safe_float(profile.problems_solved or raw.get('total_solved', 0))
@@ -112,15 +113,15 @@ class FormulaEvaluator:
                 metrics['topcoder_rating'] = safe_float(profile.contest_rating or raw.get('rating', 0))
                 metrics['topcoder_solved'] = safe_float(profile.problems_solved or raw.get('problems_solved', 0))
 
-        # Inspect custom form submission values (custom fields)
-        val_list = values if values is not None else (submission.values.all() if hasattr(submission, 'values') else [])
-        for v in val_list:
-            if v and v.field and v.field.field_key:
-                val_text = (v.value_text or '').strip()
-                try:
-                    metrics[v.field.field_key] = float(val_text)
-                except (ValueError, TypeError):
-                    pass
+        # Inspect custom form submission values from MongoDB dynamic answers
+        answers_map = dynamic_answers if dynamic_answers is not None else submission.get_dynamic_answers()
+        if answers_map:
+            for field_key, raw_answer in answers_map.items():
+                if field_key and raw_answer is not None:
+                    try:
+                        metrics[field_key] = float(str(raw_answer).strip())
+                    except (ValueError, TypeError):
+                        pass
 
         return metrics
 
@@ -235,9 +236,16 @@ class FormulaEvaluator:
     @classmethod
     def evaluate_submission(cls, submission: Submission, formula: ScoreFormula) -> CalculatedScore:
         """Calculate score breakdown for a single submission using the given formula."""
-        metrics = cls.extract_metric_values(submission)
+        metrics = cls.extract_metric_values(submission, dynamic_answers=submission.get_dynamic_answers())
         manual_adj = getattr(submission, 'manual_score_adjustment', 0.0) or 0.0
         res = cls.calculate_submission_score(metrics, formula, manual_score_adjustment=manual_adj)
+
+        DynamicDocumentRepository.save_score_breakdown(
+            submission_id=submission.id,
+            form_id=submission.form_id,
+            formula_id=formula.id,
+            breakdown=res['breakdown'],
+        )
 
         calc_score = CalculatedScore(
             submission_id=submission.id,
@@ -249,8 +257,8 @@ class FormulaEvaluator:
             penalty_deductions=res['penalty_deductions'],
             bonus_awarded=res['bonus_awarded'],
             grade=res['grade'],
-            breakdown_json=res['breakdown']
         )
+        calc_score._mongo_breakdown = res['breakdown']
         return calc_score
 
     @classmethod
@@ -296,16 +304,18 @@ class FormulaEvaluator:
         LeaderboardEntry.query.filter_by(form_id=form_id).delete(synchronize_session='fetch')
         db.session.commit()
 
-        # Pre-fetch all profiles and custom values in batch to eliminate N+1 queries
+        # Pre-fetch all profiles and MongoDB dynamic documents in batch
         all_profiles = PlatformProfile.query.filter(PlatformProfile.submission_id.in_(sub_ids)).all()
+        mongo_payloads_map = DynamicDocumentRepository.get_platform_payloads_batch(sub_ids)
+        mongo_responses_map = DynamicDocumentRepository.get_submission_responses_batch(sub_ids)
+
         profiles_by_sub: Dict[int, List[PlatformProfile]] = {}
         for p in all_profiles:
+            sub_payloads = mongo_payloads_map.get(p.submission_id, {})
+            p_key = (p.platform_name or '').lower()
+            if p_key in sub_payloads:
+                p._mongo_raw_data = sub_payloads[p_key]
             profiles_by_sub.setdefault(p.submission_id, []).append(p)
-
-        all_values = SubmissionValue.query.filter(SubmissionValue.submission_id.in_(sub_ids)).all()
-        values_by_sub: Dict[int, List[SubmissionValue]] = {}
-        for v in all_values:
-            values_by_sub.setdefault(v.submission_id, []).append(v)
 
         rules = formula.rules.all()
 
@@ -313,8 +323,13 @@ class FormulaEvaluator:
         scored_data: List[Dict[str, Any]] = []
         for sub in submissions:
             sub_profs = profiles_by_sub.get(sub.id, [])
-            sub_vals = values_by_sub.get(sub.id, [])
-            metrics = cls.extract_metric_values(sub, profiles=sub_profs, values=sub_vals)
+            resp_doc = mongo_responses_map.get(sub.id)
+            dyn_answers = (resp_doc.get('answers') if resp_doc else None)
+            metrics = cls.extract_metric_values(
+                sub,
+                profiles=sub_profs,
+                dynamic_answers=dyn_answers,
+            )
             manual_adj = getattr(sub, 'manual_score_adjustment', 0.0) or 0.0
 
             res = cls.calculate_submission_score(metrics, formula, rules=rules, manual_score_adjustment=manual_adj)
@@ -368,7 +383,19 @@ class FormulaEvaluator:
                 item['final_score'] = round((pct / 100.0) * max_marks, 2)
             scored_data.sort(key=lambda item: item['final_score'], reverse=True)
 
-        # Phase 4: Persist CalculatedScore and LeaderboardEntry records
+        # Phase 4: Persist CalculatedScore records (Neon) & dynamic breakdowns (MongoDB)
+        mongo_breakdowns_batch: List[Dict[str, Any]] = [
+            {
+                'submission_id': item['submission'].id,
+                'form_id': form_id,
+                'formula_id': formula.id,
+                'breakdown': item['result']['breakdown'],
+            }
+            for item in scored_data
+        ]
+        DynamicDocumentRepository.delete_score_breakdowns_for_form(form_id)
+        DynamicDocumentRepository.save_score_breakdowns_batch(mongo_breakdowns_batch)
+
         for rank, item in enumerate(scored_data, start=1):
             sub = item['submission']
             sub_profs = item['sub_profs']
@@ -376,7 +403,6 @@ class FormulaEvaluator:
             final_s = item['final_score']
             pct = percentiles[rank - 1] if rank - 1 < len(percentiles) else 50.0
 
-            # Percentage-based grade evaluation on final normalized score
             pct_final = (final_s / max_marks * 100.0) if max_marks > 0 else 0.0
             grade = 'A+' if pct_final >= 85 else ('A' if pct_final >= 70 else ('B' if pct_final >= 55 else ('C' if pct_final >= 40 else 'D')))
 
@@ -392,7 +418,6 @@ class FormulaEvaluator:
                 rank=rank,
                 percentile=pct,
                 grade=grade,
-                breakdown_json=res['breakdown']
             )
             db.session.add(calc)
 

@@ -286,8 +286,8 @@ class ExcelExporter:
             'kaggle_medals': {'title': 'Kaggle Medals', 'align': 'center'},
         }
 
-        # Add dynamic custom form fields to available columns
-        for f in form.fields.order_by('display_order').all():
+        # Add dynamic custom form fields from MongoDB form_schemas to available columns
+        for f in form.get_fields():
             k = f"q_{f.field_key}"
             if k not in col_defs:
                 col_defs[k] = {'title': f.label, 'align': 'left', 'field_key': f.field_key}
@@ -401,7 +401,7 @@ class ExcelExporter:
                 elif c == 'codeforces_rating':
                     val = int(profiles.get('codeforces').contest_rating) if 'codeforces' in profiles else 0
                 elif c == 'codeforces_rank':
-                    val = (profiles.get('codeforces').raw_data or {}).get('rank', 'unrated') if 'codeforces' in profiles else ''
+                    val = profiles.get('codeforces').effective_raw_data.get('rank', 'unrated') if 'codeforces' in profiles else ''
 
                 # GitHub
                 elif c == 'github_handle':
@@ -409,9 +409,9 @@ class ExcelExporter:
                 elif c == 'github_repos':
                     val = profiles.get('github').problems_solved if 'github' in profiles else 0
                 elif c == 'github_stars':
-                    val = (profiles.get('github').raw_data or {}).get('stars_earned', 0) if 'github' in profiles else 0
+                    val = profiles.get('github').effective_raw_data.get('stars_earned', 0) if 'github' in profiles else 0
                 elif c == 'github_contributions':
-                    val = (profiles.get('github').raw_data or {}).get('contributions_year', 0) if 'github' in profiles else 0
+                    val = profiles.get('github').effective_raw_data.get('contributions_year', 0) if 'github' in profiles else 0
 
                 # HackerRank
                 elif c == 'hackerrank_handle':
@@ -425,7 +425,7 @@ class ExcelExporter:
                     val = p.username if p else ''
                 elif c == 'gfg_score':
                     p = profiles.get('gfg') or profiles.get('geeksforgeeks')
-                    val = (p.raw_data or {}).get('coding_score', 0) if p else 0
+                    val = p.effective_raw_data.get('coding_score', 0) if p else 0
                 elif c == 'gfg_problems':
                     p = profiles.get('gfg') or profiles.get('geeksforgeeks')
                     val = p.problems_solved if p else 0
@@ -450,7 +450,7 @@ class ExcelExporter:
                 elif c == 'kaggle_handle':
                     val = profiles.get('kaggle').username if 'kaggle' in profiles else ''
                 elif c == 'kaggle_tier':
-                    val = (profiles.get('kaggle').raw_data or {}).get('tier', 'Contributor') if 'kaggle' in profiles else ''
+                    val = profiles.get('kaggle').effective_raw_data.get('tier', 'Contributor') if 'kaggle' in profiles else ''
                 elif c == 'kaggle_medals':
                     val = profiles.get('kaggle').stars_or_badges if 'kaggle' in profiles else 0
 
@@ -512,7 +512,7 @@ class ExcelExporter:
             cf_rank = 'unrated'
             
             for p in s.platform_profiles_list:
-                raw = p.raw_data or {}
+                raw = p.effective_raw_data
                 p_name = p.platform_name.lower()
                 if p_name == 'leetcode':
                     lc_solved = p.problems_solved or raw.get('total_solved', 0)

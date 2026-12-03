@@ -1,8 +1,20 @@
 import hashlib
 import secrets
+import threading
 from datetime import datetime, timezone, timedelta
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict
 from app.models import db
+
+_otp_locks_guard = threading.Lock()
+_otp_issue_locks: Dict[Tuple[str, str], threading.Lock] = {}
+
+
+def _get_issue_lock(email: str, purpose: str) -> threading.Lock:
+    key = (email.lower().strip(), purpose.strip())
+    with _otp_locks_guard:
+        if key not in _otp_issue_locks:
+            _otp_issue_locks[key] = threading.Lock()
+        return _otp_issue_locks[key]
 
 def utc_now() -> datetime:
     """Return timezone-naive UTC datetime for consistent database storage."""
@@ -80,6 +92,28 @@ class EmailOTP(db.Model):
         db.session.commit()
 
         return otp_record, raw_code
+
+    @classmethod
+    def issue_otp_if_allowed(
+        cls,
+        email: str,
+        purpose: str = 'registration',
+        cooldown_seconds: int = 60,
+        validity_minutes: int = 10,
+    ) -> Tuple[bool, Optional[str], int]:
+        """
+        Atomically check cooldown and issue a new OTP under a per-(email, purpose) lock.
+        Guarantees concurrent or double-submitted requests cannot generate/send duplicate OTPs.
+        Returns (issued: bool, raw_code: Optional[str], cooldown_seconds: int).
+        """
+        normalized_email = email.lower().strip()
+        lock = _get_issue_lock(normalized_email, purpose)
+        with lock:
+            can_send, remaining = cls.can_resend(normalized_email, purpose, cooldown_seconds=cooldown_seconds)
+            if not can_send:
+                return False, None, remaining
+            _, raw_code = cls.create_otp(normalized_email, purpose=purpose, validity_minutes=validity_minutes)
+            return True, raw_code, cooldown_seconds
 
     @classmethod
     def verify_otp(cls, email: str, purpose: str, candidate_code: str) -> Tuple[bool, str]:

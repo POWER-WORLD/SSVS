@@ -68,7 +68,8 @@
       </div>
 
       <!-- Itemized Formula Breakdown -->
-      {% if score and score.breakdown_json %}
+      {% set breakdown = score.effective_breakdown if score else {} %}
+      {% if breakdown %}
       <div class="card card-modern p-4">
         <h6 class="fw-bold mb-3"><i class="bi bi-calculator-fill text-primary me-2"></i> Scoring Metric Breakdown</h6>
         <div class="table-responsive">
@@ -81,7 +82,7 @@
               </tr>
             </thead>
             <tbody>
-              {% for k, item in score.breakdown_json.items() %}
+              {% for k, item in breakdown.items() %}
               <tr>
                 <td>{{ item.label }}</td>
                 <td class="font-monospace text-muted">{{ item.raw_value }}</td>
@@ -153,7 +154,7 @@
                 </a>
               </div>
 
-              {% set raw = prof.raw_data or {} %}
+              {% set raw = prof.effective_raw_data %}
               <div class="small d-flex flex-column gap-1">
                 {% if prof.platform_name == 'leetcode' %}
                   <div class="d-flex justify-content-between"><span>Total Solved:</span><strong>{{ prof.problems_solved }}</strong></div>
@@ -237,7 +238,7 @@
             <tbody>
               {% for val in values %}
               <tr>
-                <td class="fw-bold text-secondary" style="width: 40%;">{{ val.field.label if val.field else 'Field' }}</td>
+                <td class="fw-bold text-secondary" style="width: 40%;">{{ val.label or 'Field' }}</td>
                 <td class="font-monospace text-break">{{ val.value_text or val.file_path or '—' }}</td>
               </tr>
               {% endfor %}

@@ -84,9 +84,21 @@ class CalculatedScore(db.Model):
     rank = db.Column(db.Integer, default=0, index=True)
     percentile = db.Column(db.Float, default=0.0)
     grade = db.Column(db.String(10), default='A')
-    
-    breakdown_json = db.Column(db.JSON, nullable=True, default=dict)
+
     calculated_at = db.Column(db.DateTime, default=utc_now, index=True)
+
+    @property
+    def effective_breakdown(self) -> dict:
+        """Return dynamic score breakdown from MongoDB."""
+        if hasattr(self, '_mongo_breakdown') and self._mongo_breakdown is not None:
+            return self._mongo_breakdown
+        from app.storage import DynamicDocumentRepository
+        if self.submission_id:
+            breakdown = DynamicDocumentRepository.get_score_breakdown(self.submission_id, self.formula_id)
+            if breakdown is not None:
+                self._mongo_breakdown = breakdown
+                return self._mongo_breakdown
+        return {}
 
     def to_dict(self):
         return {
@@ -102,7 +114,7 @@ class CalculatedScore(db.Model):
             'rank': self.rank,
             'percentile': round(self.percentile, 1),
             'grade': self.grade,
-            'breakdown': self.breakdown_json or {},
+            'breakdown': self.effective_breakdown,
             'calculated_at': self.calculated_at.isoformat() if self.calculated_at else None
         }
 

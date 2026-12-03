@@ -5,12 +5,13 @@ from flask import Blueprint, render_template, redirect, url_for, flash, request,
 from werkzeug.utils import secure_filename
 from app.models import db
 from app.models.user import Teacher
-from app.models.form import Form, FormField
-from app.models.submission import Submission, SubmissionValue
+from app.models.form import Form
+from app.models.submission import Submission
 from app.models.scoring import LeaderboardEntry, CalculatedScore
 from app.utils.background import queue_submission_processing
 from app.utils.security import is_allowed_file
 from app.utils.qrcode_gen import generate_qr_base64
+from app.storage import DynamicDocumentRepository
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -29,8 +30,7 @@ def view_form(slug):
     if form.max_responses and form.submission_count >= form.max_responses:
         return render_template('student/form_closed.html', form=form, reason="This form has reached its maximum response capacity.")
 
-    fields = form.fields.order_by(FormField.display_order.asc()).all()
-    FormField.preload_for_fields(fields)
+    fields = form.get_fields()
     
     # Group fields by section title
     sections = {}
@@ -49,7 +49,7 @@ def submit_form(slug):
         flash('This form is currently not accepting submissions.', 'danger')
         return redirect(url_for('student.view_form', slug=slug))
 
-    fields = form.fields.order_by(FormField.display_order.asc()).all()
+    fields = form.get_fields()
     
     extracted_data = {}
     for f in fields:
@@ -122,17 +122,31 @@ def submit_form(slug):
     db.session.add(submission)
     db.session.flush()
 
-    # Save values
+    # Save dynamic form responses exclusively in MongoDB (variable schema per form)
+    answers = {}
+    field_snapshots = []
     for f in fields:
         val = extracted_data.get(f.field_key)
         if val:
-            sub_val = SubmissionValue(
-                submission_id=submission.id,
-                field_id=f.id,
-                value_text=str(val) if f.field_type not in ('file', 'image') else None,
-                file_path=str(val) if f.field_type in ('file', 'image') else None
-            )
-            db.session.add(sub_val)
+            is_file_field = f.field_type in ('file', 'image')
+            answers[f.field_key] = str(val)
+            field_snapshots.append({
+                'field_id': f.id,
+                'field_key': f.field_key,
+                'label': f.label,
+                'field_type': f.field_type,
+                'platform_metric_binding': f.platform_metric_binding,
+                'value_text': str(val) if not is_file_field else None,
+                'file_path': str(val) if is_file_field else None,
+            })
+
+    DynamicDocumentRepository.save_submission_responses(
+        submission_id=submission.id,
+        submission_uuid=submission.uuid,
+        form_id=form.id,
+        answers=answers,
+        field_snapshots=field_snapshots,
+    )
 
     db.session.commit()
 
@@ -144,9 +158,10 @@ def submit_form(slug):
 @student_bp.route('/submission/<uuid>/status')
 def submission_status(uuid):
     submission = Submission.query.filter_by(uuid=uuid).first_or_404()
+    Submission.preload_for_list([submission])
     form = submission.form
     score = submission.latest_score
-    profiles = submission.platform_profiles.all()
+    profiles = submission.platform_profiles_list
     
     return render_template(
         'student/status.html',
@@ -159,9 +174,10 @@ def submission_status(uuid):
 @student_bp.route('/submission/<uuid>/scorecard')
 def view_scorecard(uuid):
     submission = Submission.query.filter_by(uuid=uuid).first_or_404()
+    Submission.preload_for_list([submission])
     form = submission.form
     score = submission.latest_score
-    profiles = submission.platform_profiles.all()
+    profiles = submission.platform_profiles_list
     
     # Total candidates count for cohort context
     total_candidates = form.submission_count
@@ -170,9 +186,9 @@ def view_scorecard(uuid):
     verify_url = url_for('student.view_scorecard', uuid=submission.uuid, _external=True)
     qr_code_b64 = generate_qr_base64(verify_url)
     
-    # Formula & rules breakdown
+    # Formula & rules breakdown (reads from MongoDB first, falls back to Neon JSON)
     formula = form.formulas.filter_by(is_active=True).first()
-    breakdown = (score.breakdown_json or {}) if score else {}
+    breakdown = score.effective_breakdown if score else {}
     
     # Platform profiles map for easy lookup
     profiles_dict = {p.platform_name.lower(): p for p in profiles}

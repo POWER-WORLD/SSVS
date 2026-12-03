@@ -1,11 +1,117 @@
 import uuid
+from dataclasses import dataclass, field as dc_field
 from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 from app.models import db
+from app.storage import DynamicDocumentRepository
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
+
+@dataclass
+class DynamicFieldOption:
+    """In-memory representation of a dynamic dropdown option stored inside MongoDB form_schemas."""
+    label: str
+    value: str
+    display_order: int = 0
+    id: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'id': self.id,
+            'label': self.label,
+            'value': self.value,
+            'display_order': self.display_order,
+        }
+
+
+@dataclass
+class DynamicFieldSchema:
+    """In-memory representation of a dynamic form field stored in MongoDB form_schemas."""
+    field_key: str
+    label: str
+    field_type: str = 'text'
+    id: Optional[int] = None
+    form_id: Optional[int] = None
+    placeholder: str = ''
+    help_text: str = ''
+    is_required: bool = False
+    default_value: str = ''
+    section_title: str = 'General Details'
+    display_order: int = 0
+    platform_metric_binding: Optional[str] = None
+    validation_rules: Dict[str, Any] = dc_field(default_factory=dict)
+    conditional_rules: Dict[str, Any] = dc_field(default_factory=dict)
+    options: List[DynamicFieldOption] = dc_field(default_factory=list)
+
+    @property
+    def options_list(self) -> List[DynamicFieldOption]:
+        return self.options
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any], form_id: Optional[int] = None, idx: int = 0) -> 'DynamicFieldSchema':
+        raw_opts = raw.get('options') or []
+        parsed_opts: List[DynamicFieldOption] = []
+        for opt_idx, opt in enumerate(raw_opts):
+            if isinstance(opt, dict):
+                lbl = str(opt.get('label', '')).strip()
+                val = str(opt.get('value', lbl)).strip()
+                opt_id = opt.get('id')
+                order = int(opt.get('display_order', opt_idx) or opt_idx)
+            else:
+                lbl = str(opt).strip()
+                val = lbl
+                opt_id = None
+                order = opt_idx
+            if lbl:
+                parsed_opts.append(DynamicFieldOption(id=opt_id, label=lbl, value=val, display_order=order))
+
+        return cls(
+            id=raw.get('id') if raw.get('id') is not None else (idx + 1),
+            form_id=raw.get('form_id') or form_id,
+            field_key=str(raw.get('field_key') or f'field_{idx + 1}'),
+            label=str(raw.get('label') or 'Untitled Field'),
+            field_type=str(raw.get('field_type') or 'text'),
+            placeholder=str(raw.get('placeholder') or ''),
+            help_text=str(raw.get('help_text') or ''),
+            is_required=bool(raw.get('is_required', False)),
+            default_value=str(raw.get('default_value') or ''),
+            section_title=str(raw.get('section_title') or 'General Details'),
+            display_order=int(raw.get('display_order', idx + 1) or (idx + 1)),
+            platform_metric_binding=raw.get('platform_metric_binding') or None,
+            validation_rules=raw.get('validation_rules') or {},
+            conditional_rules=raw.get('conditional_rules') or {},
+            options=parsed_opts,
+        )
+
+    def to_dict(self, include_options: bool = True) -> Dict[str, Any]:
+        data: Dict[str, Any] = {
+            'id': self.id,
+            'form_id': self.form_id,
+            'field_key': self.field_key,
+            'label': self.label,
+            'field_type': self.field_type,
+            'placeholder': self.placeholder,
+            'help_text': self.help_text,
+            'is_required': self.is_required,
+            'default_value': self.default_value,
+            'section_title': self.section_title,
+            'display_order': self.display_order,
+            'platform_metric_binding': self.platform_metric_binding,
+            'validation_rules': self.validation_rules or {},
+            'conditional_rules': self.conditional_rules or {},
+        }
+        if include_options:
+            data['options'] = [opt.to_dict() for opt in self.options]
+        return data
+
+
 class Form(db.Model):
+    """Fixed-schema assessment form metadata stored in Neon PostgreSQL.
+    Dynamic per-form field schemas are stored in MongoDB (form_schemas).
+    """
     __tablename__ = 'forms'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -16,9 +122,9 @@ class Form(db.Model):
     instructions = db.Column(db.Text, nullable=True)
     college_logo = db.Column(db.String(300), nullable=True)
     theme_color = db.Column(db.String(20), default='#4f46e5')
-    
+
     teacher_id = db.Column(db.Integer, db.ForeignKey('teachers.id'), nullable=False, index=True)
-    
+
     # Publishing & access control
     is_published = db.Column(db.Boolean, default=False)
     is_closed = db.Column(db.Boolean, default=False)
@@ -31,12 +137,11 @@ class Form(db.Model):
     enable_leaderboard = db.Column(db.Boolean, default=True)
     is_public = db.Column(db.Boolean, default=True)
     qr_code_path = db.Column(db.String(300), nullable=True)
-    
+
     created_at = db.Column(db.DateTime, default=utc_now)
     updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
 
-    # Relationships
-    fields = db.relationship('FormField', backref='form', lazy='dynamic', cascade='all, delete-orphan', order_by='FormField.display_order')
+    # Fixed relational relationships
     submissions = db.relationship('Submission', backref='form', lazy='dynamic', cascade='all, delete-orphan')
     formulas = db.relationship('ScoreFormula', backref='form', lazy='dynamic', cascade='all, delete-orphan')
     leaderboard_entries = db.relationship('LeaderboardEntry', backref='parent_form', lazy='dynamic', cascade='all, delete-orphan')
@@ -56,6 +161,25 @@ class Form(db.Model):
         if self.max_responses and self.submission_count >= self.max_responses:
             return False
         return True
+
+    def get_fields_payload(self) -> List[Dict[str, Any]]:
+        """Return ordered dynamic field definitions from MongoDB."""
+        if hasattr(self, '_mongo_fields_cache') and self._mongo_fields_cache is not None:
+            return self._mongo_fields_cache
+        raw_fields = DynamicDocumentRepository.get_form_schema(self.id) or []
+        ordered = sorted(raw_fields, key=lambda f: int(f.get('display_order', 0) or 0))
+        self._mongo_fields_cache = ordered
+        return ordered
+
+    def get_fields(self) -> List[DynamicFieldSchema]:
+        """Return ordered DynamicFieldSchema objects from MongoDB."""
+        payload = self.get_fields_payload()
+        return [DynamicFieldSchema.from_dict(item, form_id=self.id, idx=idx) for idx, item in enumerate(payload)]
+
+    def save_fields(self, fields_payload: List[Dict[str, Any]]) -> bool:
+        """Persist dynamic field schema to MongoDB and refresh local cache."""
+        self._mongo_fields_cache = fields_payload
+        return DynamicDocumentRepository.save_form_schema(self.id, self.uuid, fields_payload)
 
     def to_dict(self, include_fields=False):
         data = {
@@ -83,92 +207,5 @@ class Form(db.Model):
             } if self.teacher else None
         }
         if include_fields:
-            data['fields'] = [f.to_dict(include_options=True) for f in self.fields.all()]
+            data['fields'] = [f.to_dict(include_options=True) for f in self.get_fields()]
         return data
-
-
-class FormField(db.Model):
-    __tablename__ = 'form_fields'
-
-    id = db.Column(db.Integer, primary_key=True)
-    form_id = db.Column(db.Integer, db.ForeignKey('forms.id'), nullable=False, index=True)
-    field_key = db.Column(db.String(80), nullable=False)
-    label = db.Column(db.String(200), nullable=False)
-    field_type = db.Column(db.String(50), nullable=False, default='text')
-    placeholder = db.Column(db.String(250), nullable=True)
-    help_text = db.Column(db.String(300), nullable=True)
-    is_required = db.Column(db.Boolean, default=False)
-    default_value = db.Column(db.String(300), nullable=True)
-    section_title = db.Column(db.String(150), nullable=True)
-    display_order = db.Column(db.Integer, default=0, index=True)
-    
-    # Platform / scoring integration binding
-    # e.g., 'roll_number', 'student_name', 'email', 'phone', 'department', 'cgpa', 'backlogs',
-    #       'leetcode_handle', 'codechef_handle', 'codeforces_handle', 'github_handle', 'hackerrank_handle', 'gfg_handle'
-    platform_metric_binding = db.Column(db.String(80), nullable=True)
-    
-    # Stored as JSON strings/dicts
-    validation_rules = db.Column(db.JSON, nullable=True, default=dict)
-    conditional_rules = db.Column(db.JSON, nullable=True, default=dict)
-
-    # Relationships
-    options = db.relationship('FieldOption', backref='field', lazy='dynamic', cascade='all, delete-orphan', order_by='FieldOption.display_order')
-
-    @property
-    def options_list(self):
-        if hasattr(self, '_preloaded_options') and self._preloaded_options is not None:
-            return self._preloaded_options
-        return self.options.all()
-
-    @classmethod
-    def preload_for_fields(cls, fields):
-        if not fields:
-            return fields
-        field_ids = [f.id for f in fields]
-        from collections import defaultdict
-        all_options = FieldOption.query.filter(FieldOption.field_id.in_(field_ids)).order_by(FieldOption.display_order.asc()).all()
-        options_map = defaultdict(list)
-        for opt in all_options:
-            options_map[opt.field_id].append(opt)
-        for f in fields:
-            f._preloaded_options = options_map.get(f.id, [])
-        return fields
-
-    def to_dict(self, include_options=True):
-        data = {
-            'id': self.id,
-            'form_id': self.form_id,
-            'field_key': self.field_key,
-            'label': self.label,
-            'field_type': self.field_type,
-            'placeholder': self.placeholder,
-            'help_text': self.help_text,
-            'is_required': self.is_required,
-            'default_value': self.default_value,
-            'section_title': self.section_title,
-            'display_order': self.display_order,
-            'platform_metric_binding': self.platform_metric_binding,
-            'validation_rules': self.validation_rules or {},
-            'conditional_rules': self.conditional_rules or {}
-        }
-        if include_options:
-            data['options'] = [opt.to_dict() for opt in self.options_list]
-        return data
-
-
-class FieldOption(db.Model):
-    __tablename__ = 'field_options'
-
-    id = db.Column(db.Integer, primary_key=True)
-    field_id = db.Column(db.Integer, db.ForeignKey('form_fields.id'), nullable=False, index=True)
-    label = db.Column(db.String(200), nullable=False)
-    value = db.Column(db.String(200), nullable=False)
-    display_order = db.Column(db.Integer, default=0)
-
-    def to_dict(self):
-        return {
-            'id': self.id,
-            'label': self.label,
-            'value': self.value,
-            'display_order': self.display_order
-        }

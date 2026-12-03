@@ -12,11 +12,22 @@ Author      : Senior Software Architect & Platform Engineer
 """
 
 import os
+import time
 import logging
+import threading
 from typing import Tuple, Dict, Any, Optional
 import requests
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
+
+_otp_dispatch_guard = threading.Lock()
+_recent_otp_dispatches: Dict[Tuple[str, str, str], float] = {}
+_OTP_DEDUP_WINDOW_SECONDS = 120.0
+
+_gas_session = requests.Session()
+_gas_session.mount('https://', HTTPAdapter(max_retries=0))
+_gas_session.mount('http://', HTTPAdapter(max_retries=0))
 
 
 def _get_config_val(key: str, default=None):
@@ -92,7 +103,7 @@ def send_gas_email(to_email: str, subject: str, html_content: str, text_content:
 
     try:
         logger.info(f"Dispatching email to {target_email} via Google Apps Script WebApp gateway...")
-        response = requests.post(
+        response = _gas_session.post(
             cfg['url'],
             json=payload,
             headers={
@@ -289,8 +300,23 @@ def build_otp_html_email(otp_code: str, purpose_label: str, validity_minutes: in
 def send_otp_code_email(to_email: str, otp_code: str, purpose: str = "registration", validity_minutes: int = 10) -> Tuple[bool, str]:
     """
     Dispatches OTP verification code email using Google Apps Script Web App.
-    Logs OTP to server console as an emergency diagnostic backup.
+    Enforces idempotent deduplication so the same (email, purpose, otp_code) is never sent twice.
     """
+    normalized_email = (to_email or '').lower().strip()
+    dedup_key = (normalized_email, purpose.strip(), str(otp_code).strip())
+    now = time.monotonic()
+
+    with _otp_dispatch_guard:
+        # Prune expired entries
+        expired = [k for k, ts in _recent_otp_dispatches.items() if now - ts > _OTP_DEDUP_WINDOW_SECONDS]
+        for k in expired:
+            _recent_otp_dispatches.pop(k, None)
+
+        if dedup_key in _recent_otp_dispatches:
+            logger.info("Skipped duplicate OTP dispatch for %s (purpose=%s).", normalized_email, purpose)
+            return True, "OTP already dispatched"
+
+        _recent_otp_dispatches[dedup_key] = now
     purpose_titles = {
         "registration": ("Faculty Account Registration", "SSVS — Verify Your Faculty Account (OTP Code)"),
         "password_reset": ("Password Reset", "SSVS — Password Reset Verification Code"),
@@ -315,4 +341,7 @@ def send_otp_code_email(to_email: str, otp_code: str, purpose: str = "registrati
 
     # Dispatch via Google Apps Script gateway
     success, msg = send_gas_email(to_email, subject, html, text)
+    if not success:
+        with _otp_dispatch_guard:
+            _recent_otp_dispatches.pop(dedup_key, None)
     return success, msg

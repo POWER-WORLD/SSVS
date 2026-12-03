@@ -15,7 +15,7 @@
           <p class="text-secondary small">Set up assessments and evaluate student cohorts effortlessly.</p>
         </div>
 
-        <form method="POST" action="{{ url_for('auth.register') }}">
+        <form method="POST" action="{{ url_for('auth.register') }}" data-single-submit="true">
           {{ form.hidden_tag() }}
 
           <div class="row g-3">
@@ -82,7 +82,7 @@
           </div>
 
           <div class="mt-4">
-            <button type="submit" class="btn btn-primary-gradient w-100 py-2 fs-6">
+            <button type="submit" class="btn btn-primary-gradient w-100 py-2 fs-6" data-pending-text="Creating Account &amp; Sending Code...">
               <i class="bi bi-check-circle-fill me-2"></i> Register Account
             </button>
           </div>

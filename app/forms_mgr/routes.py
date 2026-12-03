@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 from flask import Blueprint, render_template, redirect, url_for, flash, request, jsonify, abort, send_file
 from flask_login import login_required, current_user
 from app.models import db
-from app.models.form import Form, FormField, FieldOption
-from app.models.submission import Submission, SubmissionValue
+from app.models.form import Form, DynamicFieldSchema
+from app.models.submission import Submission
 from app.models.platform_profile import PlatformProfile
 from app.models.scoring import ScoreFormula, FormulaRule, LeaderboardEntry
 from app.models.audit import ActivityLog
@@ -15,6 +15,7 @@ from app.scoring_engine.default_presets import DEFAULT_PRESETS
 from app.scoring_engine.formula_evaluator import FormulaEvaluator
 from app.export.excel_exporter import ExcelExporter
 from app.extractors import extract_all_profiles
+from app.storage import DynamicDocumentRepository
 
 forms_mgr_bp = Blueprint('forms_mgr', __name__, url_prefix='/forms')
 
@@ -75,29 +76,25 @@ def create_form():
             {'key': 'codeforces_handle', 'label': 'Codeforces Handle (Optional)', 'type': 'text', 'req': False, 'order': 10, 'bind': 'codeforces_handle', 'sec': 'Coding Profiles', 'ph': 'tourist'}
         ]
 
-        for df in default_fields:
-            field = FormField(
-                form_id=form.id,
-                field_key=df['key'],
-                label=df['label'],
-                field_type=df['type'],
-                is_required=df['req'],
-                display_order=df['order'],
-                platform_metric_binding=df['bind'],
-                section_title=df['sec'],
-                placeholder=df.get('ph', '')
-            )
-            db.session.add(field)
-            db.session.flush()
-
-            if 'opts' in df:
-                for idx, opt_text in enumerate(df['opts']):
-                    db.session.add(FieldOption(
-                        field_id=field.id,
-                        label=opt_text,
-                        value=opt_text,
-                        display_order=idx
-                    ))
+        fields_payload = []
+        for idx, df in enumerate(default_fields, start=1):
+            opts = [
+                {'id': opt_idx + 1, 'label': opt_text, 'value': opt_text, 'display_order': opt_idx}
+                for opt_idx, opt_text in enumerate(df.get('opts', []))
+            ]
+            fields_payload.append(DynamicFieldSchema.from_dict({
+                'id': idx,
+                'form_id': form.id,
+                'field_key': df['key'],
+                'label': df['label'],
+                'field_type': df['type'],
+                'is_required': df['req'],
+                'display_order': df['order'],
+                'platform_metric_binding': df['bind'],
+                'section_title': df['sec'],
+                'placeholder': df.get('ph', ''),
+                'options': opts,
+            }, form_id=form.id, idx=idx - 1).to_dict(include_options=True))
 
         # Create standard scoring formula
         std_preset = DEFAULT_PRESETS['standard_placement']
@@ -135,6 +132,8 @@ def create_form():
         ))
         db.session.commit()
 
+        form.save_fields(fields_payload)
+
         flash(f'Form "{form.title}" created! You can now customize fields and settings.', 'success')
         return redirect(url_for('forms_mgr.builder', form_id=form.id))
 
@@ -144,7 +143,7 @@ def create_form():
 @login_required
 def builder(form_id):
     form = Form.query.filter_by(id=form_id, teacher_id=current_user.id).first_or_404()
-    fields = form.fields.order_by(FormField.display_order.asc()).all()
+    fields = form.get_fields()
     fields_data = [f.to_dict(include_options=True) for f in fields]
     return render_template('forms/builder.html', form=form, fields=fields, fields_data=fields_data)
 
@@ -203,32 +202,12 @@ def duplicate(form_id):
     db.session.add(clone)
     db.session.flush()
     
-    # Clone fields
-    for f in original.fields.all():
-        cloned_field = FormField(
-            form_id=clone.id,
-            field_key=f.field_key,
-            label=f.label,
-            field_type=f.field_type,
-            placeholder=f.placeholder,
-            help_text=f.help_text,
-            is_required=f.is_required,
-            default_value=f.default_value,
-            section_title=f.section_title,
-            display_order=f.display_order,
-            platform_metric_binding=f.platform_metric_binding,
-            validation_rules=f.validation_rules,
-            conditional_rules=f.conditional_rules
-        )
-        db.session.add(cloned_field)
-        db.session.flush()
-        for opt in f.options.all():
-            db.session.add(FieldOption(
-                field_id=cloned_field.id,
-                label=opt.label,
-                value=opt.value,
-                display_order=opt.display_order
-            ))
+    # Clone dynamic fields schema for MongoDB
+    cloned_fields_payload = []
+    for f in original.get_fields():
+        f_dict = f.to_dict(include_options=True)
+        f_dict['form_id'] = clone.id
+        cloned_fields_payload.append(f_dict)
             
     # Clone scoring formula
     orig_formula = original.formulas.filter_by(is_active=True).first()
@@ -258,6 +237,7 @@ def duplicate(form_id):
             ))
 
     db.session.commit()
+    clone.save_fields(cloned_fields_payload)
     flash(f'Form duplicated as "{clone.title}".', 'success')
     return redirect(url_for('forms_mgr.list_forms'))
 
@@ -362,9 +342,10 @@ def submissions(form_id):
 def submission_detail(form_id, submission_id):
     form = Form.query.filter_by(id=form_id, teacher_id=current_user.id).first_or_404()
     submission = Submission.query.filter_by(id=submission_id, form_id=form.id).first_or_404()
-    profiles = submission.platform_profiles.all()
+    Submission.preload_for_list([submission])
+    profiles = submission.platform_profiles_list
     score = submission.latest_score
-    values = submission.values.all()
+    values = submission.get_response_items()
     
     return render_template(
         'submissions/detail.html',
@@ -410,13 +391,35 @@ def edit_submission(form_id, submission_id):
             submission.manual_score_adjustment = 0.0
             
         submission.last_modified_by = current_user.full_name or current_user.email
-        submission.updated_at = datetime.utcnow()
+        submission.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         
-        # Update custom form field values
-        for val in submission.values.all():
-            f_key = val.field.field_key if val.field else None
-            if f_key and f_key in request.form:
-                val.value_text = request.form.get(f_key, '').strip()
+        # Update custom form field values (MongoDB dynamic responses + legacy relational rows)
+        current_items = submission.get_response_items()
+        updated_answers = {}
+        updated_snapshots = []
+        for item in current_items:
+            f_key = item.get('field_key')
+            new_val = request.form.get(f_key, item.get('value_text') or '').strip() if (f_key and f_key in request.form) else item.get('value_text')
+            if f_key and (new_val is not None or item.get('file_path')):
+                updated_answers[f_key] = new_val if new_val is not None else item.get('file_path')
+            updated_snapshots.append({
+                'field_id': item.get('field_id'),
+                'field_key': f_key,
+                'label': item.get('label'),
+                'field_type': item.get('field_type'),
+                'platform_metric_binding': item.get('platform_metric_binding'),
+                'value_text': new_val,
+                'file_path': item.get('file_path'),
+            })
+
+        if updated_snapshots:
+            DynamicDocumentRepository.save_submission_responses(
+                submission_id=submission.id,
+                submission_uuid=submission.uuid,
+                form_id=form.id,
+                answers=updated_answers,
+                field_snapshots=updated_snapshots,
+            )
                 
         # Update platform handles
         platforms = ['leetcode', 'codechef', 'codeforces', 'github', 'hackerrank', 'gfg', 'atcoder', 'interviewbit', 'kaggle', 'spoj', 'codingninjas', 'cses', 'topcoder']
@@ -463,8 +466,9 @@ def edit_submission(form_id, submission_id):
         return redirect(url_for('forms_mgr.submission_detail', form_id=form.id, submission_id=submission.id))
         
     # GET
-    profiles = {p.platform_name.lower(): p for p in submission.platform_profiles.all()}
-    values = submission.values.all()
+    Submission.preload_for_list([submission])
+    profiles = {p.platform_name.lower(): p for p in submission.platform_profiles_list}
+    values = submission.get_response_items()
     score = submission.latest_score
     return render_template(
         'submissions/edit.html',
@@ -481,8 +485,10 @@ def delete_submission(form_id, submission_id):
     form = Form.query.filter_by(id=form_id, teacher_id=current_user.id).first_or_404()
     submission = Submission.query.filter_by(id=submission_id, form_id=form.id).first_or_404()
     name = submission.student_name
+    sub_id = submission.id
     db.session.delete(submission)
     db.session.commit()
+    DynamicDocumentRepository.delete_submission_documents(sub_id)
     FormulaEvaluator.update_form_ranks_and_leaderboard(form.id)
     flash(f'Submission for {name} has been deleted and cohort ranks updated.', 'info')
     return redirect(url_for('forms_mgr.submissions', form_id=form.id))
@@ -571,9 +577,12 @@ def batch_action(form_id):
             flash(f'Recalculated scores and updated rankings for {len(subs)} candidate(s).', 'success')
     elif action == 'delete':
         count = len(subs)
+        sub_ids_deleted = [s.id for s in subs]
         for s in subs:
             db.session.delete(s)
         db.session.commit()
+        for sid in sub_ids_deleted:
+            DynamicDocumentRepository.delete_submission_documents(sid)
         FormulaEvaluator.update_form_ranks_and_leaderboard(form.id)
         flash(f'Deleted {count} selected submission(s).', 'info')
     else:
@@ -640,14 +649,14 @@ def compare_submissions(form_id):
             'codechef_rating': cc.contest_rating if cc else 0,
             'codeforces_rating': cf.contest_rating if cf else 0,
             'github_repos': gh.problems_solved if gh else 0,
-            'github_stars': (gh.raw_data or {}).get('stars_earned', 0) if gh else 0,
+            'github_stars': gh.effective_raw_data.get('stars_earned', 0) if gh else 0,
             'atcoder_rating': atc.contest_rating if atc else 0,
             'interviewbit_score': ib.contest_rating if ib else 0,
             'kaggle_medals': kg.stars_or_badges if kg else 0,
             'spoj_solved': spoj.problems_solved if spoj else 0,
-            'spoj_points': float((spoj.raw_data or {}).get('points', 0)) if spoj else 0.0,
+            'spoj_points': float(spoj.effective_raw_data.get('points', 0)) if spoj else 0.0,
             'codingninjas_solved': cn.problems_solved if cn else 0,
-            'codingninjas_level': (cn.raw_data or {}).get('level', '') if cn else '',
+            'codingninjas_level': cn.effective_raw_data.get('level', '') if cn else '',
             'cses_solved': cses.problems_solved if cses else 0,
             'topcoder_rating': tc.contest_rating if tc else 0,
         })
@@ -767,7 +776,7 @@ def formula_builder(form_id):
         return redirect(url_for('forms_mgr.formula_builder', form_id=form.id))
 
     rules = formula.rules.all() if formula else []
-    custom_fields = [f for f in form.fields.all() if f.field_key]
+    custom_fields = [f for f in form.get_fields() if f.field_key]
     return render_template(
         'scoring/formula_builder.html',
         form=form,
@@ -825,7 +834,12 @@ def apply_preset(form_id, preset_name):
 def delete_form(form_id):
     form = Form.query.filter_by(id=form_id, teacher_id=current_user.id).first_or_404()
     title = form.title
+    sub_ids = [s.id for s in form.submissions.all()]
     db.session.delete(form)
     db.session.commit()
+    for sid in sub_ids:
+        DynamicDocumentRepository.delete_submission_documents(sid)
+    DynamicDocumentRepository.delete_score_breakdowns_for_form(form_id)
+    DynamicDocumentRepository.delete_form_schema(form_id)
     flash(f'Form "{title}" and all related submissions have been deleted.', 'info')
     return redirect(url_for('forms_mgr.list_forms'))

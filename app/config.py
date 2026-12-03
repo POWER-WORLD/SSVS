@@ -6,7 +6,7 @@ BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 load_dotenv(os.path.join(BASE_DIR, '.env'))
 
 def get_database_uri(default_sqlite_name='ssvs_dev.db'):
-    db_url = os.environ.get('DATABASE_URL')
+    db_url = os.environ.get('NEON_DATABASE_URL') or os.environ.get('DATABASE_URL')
     if db_url:
         if db_url.startswith('postgres://'):
             db_url = db_url.replace('postgres://', 'postgresql://', 1)
@@ -106,10 +106,14 @@ class Config:
             "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
             "font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; "
             "img-src 'self' data: https: blob:; "
-            "connect-src 'self' https://ssvsportal.onrender.com; "
+            "connect-src 'self' https://ssvsportal.onrender.com https://cdn.jsdelivr.net; "
             "frame-ancestors 'self';"
         )
     }
+
+    # MongoDB Configuration (Dynamic / Variable-Schema Document Storage)
+    MONGO_DATABASE_URL = os.environ.get('MONGO_DATABASE_URL', '')
+    MONGO_DB_NAME = os.environ.get('MONGO_DB_NAME', 'ssvs_dynamic')
 
     # Google Apps Script Email Gateway Settings
     GAS_EMAIL_URL = os.environ.get('GAS_EMAIL_URL', '')
@@ -156,6 +160,7 @@ class TestingConfig(Config):
     TESTING = True
     SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
     SQLALCHEMY_ENGINE_OPTIONS = {}
+    MONGO_DATABASE_URL = ''
     WTF_CSRF_ENABLED = False
     GAS_EMAIL_URL = 'https://script.google.com/macros/s/test-deployment-id/exec'
     GAS_SECRET_TOKEN = 'test_gas_secret_token_2026'

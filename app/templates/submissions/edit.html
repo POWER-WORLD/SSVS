@@ -89,8 +89,8 @@
           <div class="d-flex flex-column gap-3">
             {% for val in values %}
             <div>
-              <label class="form-label small fw-bold">{{ val.field.label if val.field else 'Field' }}</label>
-              <input type="text" name="{{ val.field.field_key if val.field else 'val_' ~ val.id }}" class="form-control form-control-sm" value="{{ val.value_text or '' }}">
+              <label class="form-label small fw-bold">{{ val.label or 'Field' }}</label>
+              <input type="text" name="{{ val.field_key }}" class="form-control form-control-sm" value="{{ val.value_text or '' }}">
             </div>
             {% endfor %}
           </div>

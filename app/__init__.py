@@ -2,6 +2,8 @@ import os
 from flask import Flask, render_template, request
 from app.config import config
 from app.models import db, login_manager, migrate, csrf
+from app.storage import mongo_manager
+from app.utils.schema_sync import ensure_relational_schema_columns
 from app.auth import auth_bp
 from app.dashboard import dashboard_bp
 from app.forms_mgr import forms_mgr_bp
@@ -40,6 +42,7 @@ def create_app(config_name=None):
     login_manager.init_app(app)
     migrate.init_app(app, db)
     csrf.init_app(app)
+    mongo_manager.init_app(app)
     
     # Exempt API blueprint from CSRF for asynchronous JSON requests if desired or allow header
     # We will pass CSRF token in JS headers, but for testing endpoints we exempt api_bp
@@ -99,7 +102,7 @@ def create_app(config_name=None):
     # Lightweight health check endpoint for Render/uptime monitoring
     @app.route('/healthz')
     def health_check():
-        return {'status': 'healthy', 'service': 'SSVS'}, 200
+        return {'status': 'healthy', 'service': 'SSVS', 'mongo': mongo_manager.health_check()}, 200
 
     # Register template filters & context processors
     @app.context_processor
@@ -130,11 +133,17 @@ def create_app(config_name=None):
             return {'error': 'Forbidden', 'message': 'Access to this resource is denied.', 'status_code': 403}, 403
         return render_template('errors/403.html'), 403
 
-    # Idempotent schema creation (run on explicit flag, in testing, or on Render deployment)
-    if app.config.get('TESTING') or os.environ.get('INIT_DB') == '1' or os.environ.get('RENDER'):
+    # Idempotent schema creation and column synchronization
+    if (
+        app.config.get('TESTING')
+        or os.environ.get('INIT_DB') == '1'
+        or os.environ.get('RENDER')
+        or config_name == 'production'
+    ):
         with app.app_context():
             try:
                 db.create_all()
+                ensure_relational_schema_columns(app, db)
             except Exception as e:
                 app.logger.warning(f"Schema init notice: {e}")
 

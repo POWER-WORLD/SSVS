@@ -67,6 +67,26 @@
       });
     });
 
+    // Single-submit guard for forms that trigger email/OTP or heavy requests
+    document.querySelectorAll('form[data-single-submit="true"]').forEach(function (formEl) {
+      formEl.addEventListener('submit', function (event) {
+        if (formEl.dataset.submitting === 'true') {
+          event.preventDefault();
+          return;
+        }
+        if (typeof formEl.checkValidity === 'function' && !formEl.checkValidity()) {
+          return;
+        }
+        formEl.dataset.submitting = 'true';
+        const submitBtn = formEl.querySelector('button[type="submit"]');
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          const pendingText = submitBtn.getAttribute('data-pending-text') || 'Processing...';
+          submitBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>${pendingText}`;
+        }
+      });
+    });
+
     // Auto-dismiss alerts after 5 seconds
     setTimeout(function () {
       const alerts = document.querySelectorAll('.alert-dismissible');

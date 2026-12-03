@@ -2,11 +2,12 @@ import re
 from flask import Blueprint, jsonify, request, abort, current_app
 from flask_login import login_required, current_user
 from app.models import db
-from app.models.form import Form, FormField, FieldOption
-from app.models.submission import Submission, SubmissionValue
+from app.models.form import Form, DynamicFieldSchema
+from app.models.submission import Submission
 from app.models.scoring import LeaderboardEntry
 from app.extractors import extract_all_profiles
 from app.scoring_engine.formula_evaluator import FormulaEvaluator
+from app.storage import DynamicDocumentRepository
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
 
@@ -14,12 +15,11 @@ api_bp = Blueprint('api', __name__, url_prefix='/api')
 @login_required
 def get_form_fields(form_id):
     form = Form.query.filter_by(id=form_id, teacher_id=current_user.id).first_or_404()
-    fields = form.fields.order_by(FormField.display_order.asc()).all()
-    FormField.preload_for_fields(fields)
+    fields_payload = [f.to_dict(include_options=True) for f in form.get_fields()]
     return jsonify({
         'status': 'success',
         'form': form.to_dict(),
-        'fields': [f.to_dict(include_options=True) for f in fields]
+        'fields': fields_payload
     })
 
 @api_bp.route('/form/<int:form_id>/save-fields', methods=['POST'])
@@ -35,55 +35,10 @@ def save_form_fields(form_id):
         return jsonify({'status': 'error', 'message': 'Fields must be a list'}), 400
 
     try:
-        # 1. Track valid existing IDs
-        incoming_ids = []
-        for f in fields_data:
-            fid = f.get('id')
-            if fid is not None:
-                try:
-                    incoming_ids.append(int(fid))
-                except (ValueError, TypeError):
-                    pass
-
-        # 2. Identify fields to delete
-        if incoming_ids:
-            fields_to_delete = FormField.query.filter(
-                FormField.form_id == form.id,
-                ~FormField.id.in_(incoming_ids)
-            ).all()
-        else:
-            fields_to_delete = FormField.query.filter_by(form_id=form.id).all()
-
-        field_ids_to_delete = [f.id for f in fields_to_delete]
-        if field_ids_to_delete:
-            # Delete child FieldOptions first to prevent ForeignKeyViolation
-            FieldOption.query.filter(FieldOption.field_id.in_(field_ids_to_delete)).delete(synchronize_session=False)
-            # Delete child SubmissionValues if any
-            SubmissionValue.query.filter(SubmissionValue.field_id.in_(field_ids_to_delete)).delete(synchronize_session=False)
-            # Safely delete the form fields
-            FormField.query.filter(FormField.id.in_(field_ids_to_delete)).delete(synchronize_session=False)
-
-        # 3. Create or update fields
         seen_keys = set()
-        saved_fields = []
+        serialized_fields = []
 
         for order_idx, f_data in enumerate(fields_data):
-            field_id = None
-            if f_data.get('id'):
-                try:
-                    field_id = int(f_data['id'])
-                except (ValueError, TypeError):
-                    field_id = None
-
-            field = None
-            if field_id:
-                field = FormField.query.filter_by(id=field_id, form_id=form.id).first()
-            
-            if not field:
-                field = FormField(form_id=form.id)
-                db.session.add(field)
-
-            # Sanitize and ensure unique field_key
             raw_key = (f_data.get('field_key') or f_data.get('label') or f"field_{order_idx + 1}").strip()
             clean_key = re.sub(r'[^a-zA-Z0-9_]', '_', raw_key).strip('_') or f"field_{order_idx + 1}"
             unique_key = clean_key
@@ -93,52 +48,60 @@ def save_form_fields(form_id):
                 unique_key = f"{clean_key}_{suffix}"
             seen_keys.add(unique_key)
 
-            field.field_key = unique_key
-            field.label = f_data.get('label', 'Untitled Field')
-            field.field_type = f_data.get('field_type', 'text')
-            field.placeholder = f_data.get('placeholder', '')
-            field.help_text = f_data.get('help_text', '')
-            field.is_required = bool(f_data.get('is_required', False))
-            field.default_value = f_data.get('default_value', '')
-            field.section_title = f_data.get('section_title', 'General')
-            field.display_order = order_idx + 1
-            field.platform_metric_binding = f_data.get('platform_metric_binding') or None
-            field.validation_rules = f_data.get('validation_rules') or {}
+            raw_options = f_data.get('options') or []
+            normalized_options = []
+            for opt_idx, opt in enumerate(raw_options):
+                if isinstance(opt, dict):
+                    lbl = str(opt.get('label', '')).strip()
+                    val = str(opt.get('value', lbl)).strip()
+                    opt_id = opt.get('id') or (opt_idx + 1)
+                else:
+                    lbl = str(opt).strip()
+                    val = lbl
+                    opt_id = opt_idx + 1
+                if lbl:
+                    normalized_options.append({
+                        'id': opt_id,
+                        'label': lbl,
+                        'value': val,
+                        'display_order': opt_idx,
+                    })
 
-            db.session.flush()
+            field_id = f_data.get('id')
+            try:
+                field_id = int(field_id) if field_id is not None else (order_idx + 1)
+            except (ValueError, TypeError):
+                field_id = order_idx + 1
 
-            # Update options if applicable (for dropdown or custom choices)
-            raw_options = f_data.get('options')
-            if raw_options is not None:
-                FieldOption.query.filter_by(field_id=field.id).delete()
-                for opt_idx, opt in enumerate(raw_options):
-                    if isinstance(opt, dict):
-                        lbl = str(opt.get('label', '')).strip()
-                        val = str(opt.get('value', lbl)).strip()
-                    else:
-                        lbl = str(opt).strip()
-                        val = lbl
-                    if lbl:
-                        db.session.add(FieldOption(
-                            field_id=field.id,
-                            label=lbl,
-                            value=val,
-                            display_order=opt_idx
-                        ))
+            field_schema = DynamicFieldSchema.from_dict({
+                'id': field_id,
+                'form_id': form.id,
+                'field_key': unique_key,
+                'label': f_data.get('label', 'Untitled Field'),
+                'field_type': f_data.get('field_type', 'text'),
+                'placeholder': f_data.get('placeholder', ''),
+                'help_text': f_data.get('help_text', ''),
+                'is_required': bool(f_data.get('is_required', False)),
+                'default_value': f_data.get('default_value', ''),
+                'section_title': f_data.get('section_title', 'General'),
+                'display_order': order_idx + 1,
+                'platform_metric_binding': f_data.get('platform_metric_binding') or None,
+                'validation_rules': f_data.get('validation_rules') or {},
+                'conditional_rules': f_data.get('conditional_rules') or {},
+                'options': normalized_options,
+            }, form_id=form.id, idx=order_idx)
+            serialized_fields.append(field_schema.to_dict(include_options=True))
 
-            saved_fields.append(field)
+        if not form.save_fields(serialized_fields):
+            return jsonify({'status': 'error', 'message': 'Failed to save dynamic form schema to MongoDB'}), 500
 
-        db.session.commit()
-
-        # Return updated serialized fields with fresh database IDs
         return jsonify({
             'status': 'success',
             'message': 'Form fields successfully saved!',
-            'fields': [f.to_dict(include_options=True) for f in saved_fields]
+            'fields': serialized_fields
         })
 
     except Exception as e:
-        db.session.rollback()
         current_app.logger.exception("Error saving form fields: %s", e)
         return jsonify({
             'status': 'error',
@@ -148,6 +111,7 @@ def save_form_fields(form_id):
 @api_bp.route('/submission/<uuid>/status', methods=['GET'])
 def get_submission_status(uuid):
     submission = Submission.query.filter_by(uuid=uuid).first_or_404()
+    Submission.preload_for_list([submission])
     score = submission.latest_score
     profiles = [p.to_dict() for p in submission.platform_profiles_list]
     

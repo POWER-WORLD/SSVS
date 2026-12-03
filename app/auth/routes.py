@@ -29,9 +29,10 @@ def login():
                 
             # If teacher registered but hasn't completed email verification, prompt for registration OTP
             if not user.email_verified:
-                can_resend, _ = EmailOTP.can_resend(user.email, 'registration', cooldown_seconds=60)
-                if can_resend:
-                    _, raw_code = EmailOTP.create_otp(user.email, purpose='registration', validity_minutes=10)
+                issued, raw_code, _ = EmailOTP.issue_otp_if_allowed(
+                    user.email, purpose='registration', cooldown_seconds=60, validity_minutes=10
+                )
+                if issued and raw_code:
                     send_otp_code_email(user.email, raw_code, purpose='registration', validity_minutes=10)
                 
                 session['pending_verification_email'] = user.email
@@ -94,18 +95,23 @@ def register():
             db.session.add(user)
 
         db.session.commit()
-        
-        _, raw_code = EmailOTP.create_otp(user.email, purpose='registration', validity_minutes=10)
-        sent, msg = send_otp_code_email(user.email, raw_code, purpose='registration', validity_minutes=10)
-        
+
+        issued, raw_code, _ = EmailOTP.issue_otp_if_allowed(
+            user.email, purpose='registration', cooldown_seconds=60, validity_minutes=10
+        )
+
         session['pending_verification_email'] = user.email
         session['pending_verification_purpose'] = 'registration'
-        
-        if sent:
-            flash(f'Registration submitted! A 6-digit verification code has been sent to {user.email}.', 'info')
+
+        if issued and raw_code:
+            sent, msg = send_otp_code_email(user.email, raw_code, purpose='registration', validity_minutes=10)
+            if sent:
+                flash(f'Registration submitted! A 6-digit verification code has been sent to {user.email}.', 'info')
+            else:
+                flash(f'Account created, but email notice: {msg}', 'warning')
         else:
-            flash(f'Account created, but email notice: {msg}', 'warning')
-            
+            flash(f'A 6-digit verification code was already sent to {user.email}. Please enter it below.', 'info')
+
         return redirect(url_for('auth.verify_otp', email=user.email, purpose='registration'))
         
     return render_template('auth/register.html', form=form)
@@ -181,15 +187,16 @@ def resend_otp():
         msg = "Email address is required to resend verification code."
         return jsonify({'success': False, 'message': msg}) if is_json else (flash(msg, 'danger') or redirect(url_for('auth.login')))
 
-    can_resend, remaining = EmailOTP.can_resend(email, purpose, cooldown_seconds=60)
-    if not can_resend:
+    issued, raw_code, remaining = EmailOTP.issue_otp_if_allowed(
+        email, purpose=purpose, cooldown_seconds=60, validity_minutes=10
+    )
+    if not issued or not raw_code:
         msg = f"Please wait {remaining} seconds before requesting another code."
         if is_json:
             return jsonify({'success': False, 'message': msg, 'cooldown': remaining}), 429
         flash(msg, 'warning')
         return redirect(url_for('auth.verify_otp', email=email, purpose=purpose))
 
-    _, raw_code = EmailOTP.create_otp(email, purpose=purpose, validity_minutes=10)
     sent, err_or_id = send_otp_code_email(email, raw_code, purpose=purpose, validity_minutes=10)
 
     if sent:
@@ -252,7 +259,8 @@ def delete_account():
         teacher_email = teacher.email
         teacher_name = teacher.full_name
 
-        # 1. Clean up uploaded files (QR codes, logos, student submission uploads)
+        # 1. Clean up uploaded files and MongoDB dynamic documents
+        from app.storage import DynamicDocumentRepository
         try:
             for form_obj in teacher.forms.all():
                 if form_obj.qr_code_path:
@@ -272,14 +280,18 @@ def delete_account():
                             pass
 
                 for sub in form_obj.submissions.all():
-                    for val in sub.values.all():
-                        if val.value_text and val.value_text.startswith('uploads/'):
-                            up_file = os.path.join(current_app.root_path, '..', val.value_text)
+                    for item in sub.get_response_items():
+                        file_ref = item.get('file_path') or item.get('value_text')
+                        if isinstance(file_ref, str) and file_ref.startswith('uploads/'):
+                            up_file = os.path.join(current_app.root_path, '..', file_ref)
                             if os.path.exists(up_file):
                                 try:
                                     os.remove(up_file)
                                 except OSError:
                                     pass
+                    DynamicDocumentRepository.delete_submission_documents(sub.id)
+                DynamicDocumentRepository.delete_score_breakdowns_for_form(form_obj.id)
+                DynamicDocumentRepository.delete_form_schema(form_obj.id)
         except Exception:
             pass
 
@@ -318,9 +330,10 @@ def forgot_password():
         user = Teacher.query.filter_by(email=email).first()
         
         if user:
-            can_resend, _ = EmailOTP.can_resend(email, 'password_reset', cooldown_seconds=60)
-            if can_resend:
-                _, raw_code = EmailOTP.create_otp(email, purpose='password_reset', validity_minutes=10)
+            issued, raw_code, _ = EmailOTP.issue_otp_if_allowed(
+                email, purpose='password_reset', cooldown_seconds=60, validity_minutes=10
+            )
+            if issued and raw_code:
                 send_otp_code_email(email, raw_code, purpose='password_reset', validity_minutes=10)
             flash(f'A 6-digit password reset code has been sent to {email}.', 'info')
             return redirect(url_for('auth.reset_password', email=email))

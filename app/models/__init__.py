@@ -12,8 +12,8 @@ migrate = Migrate()
 csrf = CSRFProtect()
 
 from .user import Teacher
-from .form import Form, FormField, FieldOption
-from .submission import Submission, SubmissionValue
+from .form import Form
+from .submission import Submission
 from .platform_profile import PlatformProfile
 from .scoring import ScoreFormula, FormulaRule, CalculatedScore, LeaderboardEntry
 from .audit import ActivityLog

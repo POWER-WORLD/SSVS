@@ -15,7 +15,7 @@
           <p class="text-secondary small">Sign in to manage assessments, score rules, and analytics.</p>
         </div>
 
-        <form method="POST" action="{{ url_for('auth.login') }}">
+        <form method="POST" action="{{ url_for('auth.login') }}" data-single-submit="true">
           {{ form.hidden_tag() }}
 
           <div class="mb-3">
@@ -48,7 +48,7 @@
             <label class="form-check-label small" for="remember">Keep me signed in on this device</label>
           </div>
 
-          <button type="submit" class="btn btn-primary-gradient w-100 py-2 fs-6">
+          <button type="submit" class="btn btn-primary-gradient w-100 py-2 fs-6" data-pending-text="Signing In...">
             <i class="bi bi-box-arrow-in-right me-2"></i> Sign In to Portal
           </button>
         </form>
