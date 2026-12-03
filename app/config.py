@@ -78,7 +78,6 @@ class Config:
         origin.strip()
         for origin in (_cors_env.split(',') if _cors_env else [
             'https://ssvsportal.onrender.com',
-            'https://skgmobile.netlify.app',
             'http://localhost:3000',
             'http://localhost:5173',
             'http://127.0.0.1:3000',
@@ -88,8 +87,6 @@ class Config:
     ]
     if 'https://ssvsportal.onrender.com' not in CORS_ORIGINS:
         CORS_ORIGINS.append('https://ssvsportal.onrender.com')
-    if 'https://skgmobile.netlify.app' not in CORS_ORIGINS:
-        CORS_ORIGINS.append('https://skgmobile.netlify.app')
 
     CORS_ALLOW_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH']
     CORS_ALLOW_HEADERS = ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRFToken', 'Accept']
@@ -109,7 +106,7 @@ class Config:
             "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
             "font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; "
             "img-src 'self' data: https: blob:; "
-            "connect-src 'self' https://ssvsportal.onrender.com https://skgmobile.netlify.app; "
+            "connect-src 'self' https://ssvsportal.onrender.com; "
             "frame-ancestors 'self';"
         )
     }
@@ -188,10 +185,8 @@ class ProductionConfig(Config):
         CORS_ORIGINS = [o.strip() for o in _prod_cors_env.split(',') if o.strip()]
         if 'https://ssvsportal.onrender.com' not in CORS_ORIGINS:
             CORS_ORIGINS.append('https://ssvsportal.onrender.com')
-        if 'https://skgmobile.netlify.app' not in CORS_ORIGINS:
-            CORS_ORIGINS.append('https://skgmobile.netlify.app')
     else:
-        CORS_ORIGINS = ['https://ssvsportal.onrender.com', 'https://skgmobile.netlify.app']
+        CORS_ORIGINS = ['https://ssvsportal.onrender.com']
 
     # Production database pool tuning
     SQLALCHEMY_ENGINE_OPTIONS = {
